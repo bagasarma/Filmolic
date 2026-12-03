@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mariadb-pvc
+  namespace: filmolic
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: filmolic-db
+  namespace: filmolic
+  labels:
+    app: filmolic-db
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: filmolic-db
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: filmolic-db
+    spec:
+      containers:
+        - name: mariadb
+          image: mariadb:10.4
+          ports:
+            - containerPort: 3306
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: filmolic-db-secret
+                  key: DB_PASSWORD
+            - name: MYSQL_DATABASE
+              valueFrom:
+                configMapKeyRef:
+                  name: filmolic-config
+                  key: DB_NAME
+          volumeMounts:
+            - name: mariadb-storage
+              mountPath: /var/lib/mysql
+            - name: db-init-script
+              mountPath: /docker-entrypoint-initdb.d
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "mysqladmin ping -h localhost -u root -p$MYSQL_ROOT_PASSWORD"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "mysqladmin ping -h localhost -u root -p$MYSQL_ROOT_PASSWORD"]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+      volumes:
+        - name: mariadb-storage
+          persistentVolumeClaim:
+            claimName: mariadb-pvc
+        - name: db-init-script
+          configMap:
+            name: filmolic-db-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: filmolic-db
+  namespace: filmolic
+spec:
+  selector:
+    app: filmolic-db
+  ports:
+    - port: 3306
+      targetPort: 3306
+  type: ClusterIP
