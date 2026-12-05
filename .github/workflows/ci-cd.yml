@@ -1,41 +1,86 @@
-name: CI/CD Pipeline Filmolic
+name: CI/CD Pipeline Filmolic (Kubernetes)
 
-# Trigger: Pipeline berjalan otomatis setiap kali ada PUSH ke branch main
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-
     steps:
-      # 1. Mengambil source code terbaru dari repositori
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # 2. Login otomatis ke Docker Hub menggunakan Secret yang sudah disimpan
+      - name: Set Short SHA
+        id: vars
+        run: echo "sha_short=$(git rev-parse --short=7 HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 3. Build & Push Image BACKEND ke Docker Hub
       - name: Build and Push Backend Image
         uses: docker/build-push-action@v5
         with:
           context: ./backend
           file: ./backend/Dockerfile
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-backend:latest
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-backend:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-backend:sha-${{ steps.vars.outputs.sha_short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      # 4. Build & Push Image FRONTEND ke Docker Hub
       - name: Build and Push Frontend Image
         uses: docker/build-push-action@v5
         with:
           context: ./frontend
           file: ./frontend/Dockerfile
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-frontend:latest
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-frontend:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/filmolic-frontend:sha-${{ steps.vars.outputs.sha_short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-k8s:
+    needs: build-and-push
+    runs-on: self-hosted
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Pre-Deploy Kubernetes Health Check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          kubectl get nodes
+          kubectl get secret filmolic-db-secret -n filmolic
+          kubectl get deployment metrics-server -n kube-system
+
+      - name: Apply & Rolling Update to Kubernetes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = git rev-parse --short=7 HEAD
+          (Get-Content k8s/03-backend.yaml) -replace 'bagasarma/filmolic-backend:latest', "bagasarma/filmolic-backend:sha-$shortSha" | kubectl apply -f -
+          (Get-Content k8s/04-frontend.yaml) -replace 'bagasarma/filmolic-frontend:latest', "bagasarma/filmolic-frontend:sha-$shortSha" | kubectl apply -f -
+
+      - name: Verify Zero-Downtime Rollout Status
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          kubectl rollout status deployment/filmolic-backend -n filmolic --timeout=180s
+          kubectl rollout status deployment/filmolic-frontend -n filmolic --timeout=180s
+          kubectl get pods -n filmolic -o wide
